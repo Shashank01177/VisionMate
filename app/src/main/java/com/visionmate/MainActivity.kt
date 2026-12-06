@@ -1,0 +1,356 @@
+package com.visionmate
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import com.google.android.gms.location.LocationServices
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+    private lateinit var previewView: PreviewView
+    private lateinit var status: TextView
+    private lateinit var tts: TextToSpeech
+    private lateinit var cameraExecutor: ExecutorService
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var cameraRunning = false
+    private var lastAnnouncementAt = 0L
+    private var lastAnnouncement = ""
+
+    private val permissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result[Manifest.permission.CAMERA] == true) startCamera()
+        if (result[Manifest.permission.RECORD_AUDIO] != true) {
+            updateStatus("Microphone permission is needed for voice commands.")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        tts = TextToSpeech(this, this)
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        buildInterface()
+        requestNeededPermissions()
+    }
+
+    private fun buildInterface() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 22, 24, 22)
+            setBackgroundColor(android.graphics.Color.rgb(18, 18, 18))
+        }
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val title = TextView(this).apply {
+            text = "VISIONMATE"
+            textSize = 28f
+            setTextColor(android.graphics.Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        val subtitle = TextView(this).apply {
+            text = "Voice-first camera and navigation assistant"
+            textSize = 15f
+            setTextColor(0xFFDDDDDD.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 8, 0, 18)
+        }
+        previewView = PreviewView(this).apply {
+            contentDescription = "Live camera preview"
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+        status = TextView(this).apply {
+            text = "Ready. Grant permissions, then tap Speak or Start camera."
+            textSize = 16f
+            setTextColor(android.graphics.Color.WHITE)
+            setPadding(4, 16, 4, 16)
+            contentDescription = text.toString()
+        }
+        content.addView(title, matchWidth())
+        content.addView(subtitle, matchWidth())
+        content.addView(previewView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(300)
+        ))
+        content.addView(status, matchWidth())
+        content.addView(makeButton("Speak") { listenForCommand() })
+        content.addView(makeButton("Start camera") { ensureCameraPermission() })
+        content.addView(makeButton("Stop camera") { stopCamera(); speak("Camera stopped.") })
+        content.addView(makeButton("Where am I?") { announceLocation() })
+        content.addView(makeButton("Navigation safety") {
+            speak("Follow your mobility aid and verify every route. VisionMate is an experimental assistant and cannot guarantee a safe path.")
+        })
+        scroll.addView(content)
+        root.addView(scroll)
+        setContentView(root)
+    }
+
+    private fun makeButton(label: String, action: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 16f
+            isAllCaps = false
+            contentDescription = label
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)
+            ).apply { setMargins(0, dp(5), 0, dp(5)) }
+        }
+
+    private fun matchWidth() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+    )
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun requestNeededPermissions() {
+        val needed = arrayOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ).filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isNotEmpty()) permissions.launch(needed.toTypedArray())
+    }
+
+    private fun ensureCameraPermission() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            permissions.launch(arrayOf(Manifest.permission.CAMERA))
+        }
+    }
+
+    private fun startCamera() {
+        if (cameraRunning) return
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            try {
+                val provider = future.get()
+                cameraProvider = provider
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                val options = ObjectDetectorOptions.Builder()
+                    .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+                    .enableMultipleObjects()
+                    .enableClassification()
+                    .build()
+                val detector = ObjectDetection.getClient(options)
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(cameraExecutor) { proxy ->
+                    val mediaImage = proxy.image
+                    if (mediaImage == null) {
+                        proxy.close()
+                    } else {
+                        val image = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
+                        detector.process(image)
+                            .addOnSuccessListener { objects ->
+                                val labels = objects.mapNotNull { obj ->
+                                    obj.labels.firstOrNull()?.text ?: if (obj.trackingId != null) "Object" else null
+                                }.distinct()
+                                if (labels.isNotEmpty()) announceDetected(labels)
+                            }
+                            .addOnFailureListener { /* Keep the camera stream alive; do not guess. */ }
+                            .addOnCompleteListener { proxy.close() }
+                    }
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                cameraRunning = true
+                updateStatus("Camera is running. Object labels are experimental and do not measure distance.")
+                speak("Camera started. I can identify some visible object labels, but I cannot guarantee obstacle detection.")
+            } catch (e: Exception) {
+                updateStatus("Could not start camera: ${e.localizedMessage ?: "unknown error"}")
+                speak("I could not start the camera.")
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun announceDetected(labels: List<String>) {
+        val now = SystemClock.elapsedRealtime()
+        val message = "I can see " + labels.take(3).joinToString(", ")
+        if (message != lastAnnouncement && now - lastAnnouncementAt > 5000) {
+            lastAnnouncement = message
+            lastAnnouncementAt = now
+            runOnUiThread { updateStatus(message) }
+            speak(message)
+        }
+    }
+
+    private fun stopCamera() {
+        cameraProvider?.unbindAll()
+        cameraRunning = false
+        updateStatus("Camera stopped.")
+    }
+
+    private fun listenForCommand() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            speak("Speech recognition is not available on this phone.")
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissions.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            speak("Please allow microphone permission and try again.")
+            return
+        }
+        speechRecognizer?.destroy()
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).also { recognizer ->
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) { updateStatus("Listening. Speak your command.") }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() { updateStatus("Processing your request.") }
+                override fun onError(error: Int) {
+                    updateStatus("I could not understand that. Please try again.")
+                    speak("I did not catch that. Please try again.")
+                }
+                override fun onResults(results: Bundle?) {
+                    val command = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (command.isNullOrBlank()) speak("Please repeat your command.") else handleCommand(command)
+                }
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a command")
+            }
+            recognizer.startListening(intent)
+        }
+    }
+
+    private fun handleCommand(raw: String) {
+        val command = raw.trim()
+        updateStatus("You said: $command")
+        val lower = command.lowercase(Locale.getDefault())
+
+        when {
+            lower.startsWith("navigate to ") || lower.startsWith("take me to ") -> {
+                val destination = command.substringAfter(" to ", "").trim()
+                if (destination.isBlank()) {
+                    speak("Please say the destination.")
+                } else {
+                    speak("Opening walking directions to $destination in Google Maps. Check the route before moving.")
+                    val uri = Uri.parse("google.navigation:q=${Uri.encode(destination)}&mode=w")
+                    launchSafely(Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.apps.maps"))
+                        .ifFalse { launchSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/?api=1&destination=${Uri.encode(destination)}&travelmode=walking"))) }
+                }
+            }
+            lower.startsWith("send message to ") -> {
+                val rest = command.substringAfter("send message to ")
+                val parts = Regex("(?i)^(.+?)\\s+saying\\s+(.+)$").find(rest)
+                if (parts == null) {
+                    speak("Say: send message to, followed by a phone number, saying, then your message.")
+                } else {
+                    val recipient = parts.groupValues[1].trim()
+                    val message = parts.groupValues[2].trim()
+                    if (!recipient.matches(Regex("[+0-9() -]{6,20}"))) {
+                        speak("This prototype needs a phone number, not a contact name. Please use the recipient's number.")
+                    } else {
+                        speak("I will open a message to $recipient. Please review it and press send.")
+                        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$recipient")).putExtra("sms_body", message)
+                        launchSafely(intent)
+                    }
+                }
+            }
+            lower.startsWith("call ") -> {
+                val number = command.substringAfter("call ").trim()
+                if (number.matches(Regex("[+0-9() -]{6,20}"))) {
+                    speak("Opening the dialer. Please verify the number and place the call.")
+                    launchSafely(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")))
+                } else speak("Please say a valid phone number.")
+            }
+            lower == "where am i" || lower == "what is my location" -> announceLocation()
+            lower == "stop camera" -> { stopCamera(); speak("Camera stopped.") }
+            lower == "start camera" -> ensureCameraPermission()
+            else -> speak("I can help with walking navigation, your current location, phone calls, text message drafts, and camera object labels. Please try one of those commands.")
+        }
+    }
+
+    private inline fun Boolean.ifFalse(block: () -> Unit) { if (!this) block() }
+
+    private fun launchSafely(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun announceLocation() {
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) {
+            speak("Location permission is needed. Please grant it and try again.")
+            permissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+            return
+        }
+        speak("Checking your current location.")
+        LocationServices.getFusedLocationProviderClient(this).lastLocation
+            .addOnSuccessListener { location ->
+                if (location == null) {
+                    speak("I cannot get a recent location. Please enable location services and try again.")
+                } else {
+                    val message = "Your last known location is latitude ${"%.5f".format(Locale.US, location.latitude)} and longitude ${"%.5f".format(Locale.US, location.longitude)}."
+                    updateStatus(message)
+                    speak(message)
+                }
+            }
+            .addOnFailureListener { speak("I could not retrieve your location.") }
+    }
+
+    private fun updateStatus(message: String) {
+        if (::status.isInitialized) {
+            status.text = message
+            status.contentDescription = message
+        }
+    }
+
+    private fun speak(message: String) {
+        if (::tts.isInitialized) tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "visionmate-${SystemClock.elapsedRealtime()}")
+    }
+
+    override fun onInit(statusCode: Int) {
+        if (statusCode == TextToSpeech.SUCCESS) tts.language = Locale.getDefault()
+    }
+
+    override fun onDestroy() {
+        stopCamera()
+        speechRecognizer?.destroy()
+        if (::tts.isInitialized) { tts.stop(); tts.shutdown() }
+        if (::cameraExecutor.isInitialized) cameraExecutor.shutdown()
+        super.onDestroy()
+    }
+}
