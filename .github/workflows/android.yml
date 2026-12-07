@@ -32,21 +32,21 @@ jobs:
           APK=app/build/outputs/apk/debug/app-debug.apk
           test -s "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | tee /tmp/apk-badging.txt
-          grep -q "package: name='com.visionmate' versionCode='3' versionName='0.3.0'" /tmp/apk-badging.txt
+          grep -q "package: name='com.visionmate' versionCode='4' versionName='0.4.0'" /tmp/apk-badging.txt
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
-          cp "$APK" VisionMate-v0.3.0.apk
+          cp "$APK" VisionMate-v0.4.0.apk
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VisionMate-v0.3.0-APK
-          path: VisionMate-v0.3.0.apk
+          name: VisionMate-v0.4.0-APK
+          path: VisionMate-v0.4.0.apk
           if-no-files-found: error
           retention-days: 30
       - name: Publish direct APK download on GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.0-build-${{ github.run_number }}
-          name: VisionMate v0.3.0 (build ${{ github.run_number }})
+          tag_name: v0.4.0-build-${{ github.run_number }}
+          name: VisionMate v0.4.0 (build ${{ github.run_number }})
           generate_release_notes: true
           make_latest: true
-          files: VisionMate-v0.3.0.apk
+          files: VisionMate-v0.4.0.apk
