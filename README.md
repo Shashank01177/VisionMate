@@ -15,6 +15,22 @@ This is an early prototype, **not a certified mobility aid**. It does not guaran
 
 The current Google Maps integration launches Google Maps navigation; it does not read live turn-by-turn instructions back into VisionMate. Camera detections are labels only and do not establish obstacle distance or whether a route is safe. The app does not silently send messages or place calls.
 
+## OpenAI-powered scene descriptions
+
+VisionMate 0.4.0 can capture a still image only when the user taps **Describe what is ahead with AI** (or says **describe**). The image is sent to the Python backend in `backend/`, which calls the OpenAI Responses API and returns a short spoken description. The camera stays quiet between explicit requests.
+
+**The OpenAI API key must never be placed in the Android app, Gradle files, GitHub source, or APK.** Deploy the backend using the root `render.yaml`, then add a newly created `OPENAI_API_KEY` in the Render service's environment settings. See [backend/README.md](backend/README.md).
+
+Configure the Android build with the public backend URL (not the OpenAI key):
+
+```bash
+gradle assembleDebug -PVISIONMATE_API_BASE_URL=https://YOUR-SERVICE.onrender.com/
+```
+
+For GitHub Actions builds, add the non-secret repository variable `VISIONMATE_API_BASE_URL` under Settings → Secrets and variables → Actions → Variables. The workflow passes it to Gradle. If it is not configured, the app displays a setup message and the AI description feature remains unavailable.
+
+Camera images are transmitted to your backend and OpenAI only after the user explicitly requests a description. AI descriptions can be incorrect and are not a substitute for a cane, guide dog, or independent safety checks.
+
 ## Build with GitHub Actions
 1. Open the **Actions** tab.
 2. Enable workflows if GitHub prompts you.
