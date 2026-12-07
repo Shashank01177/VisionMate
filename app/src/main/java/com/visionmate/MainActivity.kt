@@ -23,17 +23,16 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.ObjectDetection
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.Locale
 import java.util.concurrent.ExecutorService
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
@@ -44,6 +43,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var cameraExecutor: ExecutorService
     private var speechRecognizer: SpeechRecognizer? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    private var imageCapture: ImageCapture? = null
     private var cameraRunning = false
     private var listening = false
     private var lastAnnouncementAt = 0L
@@ -119,13 +119,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         voiceCard.addView(status)
         voiceCard.addView(makeButton("🎙  SPEAK A COMMAND", true) { listenForCommand() })
-        voiceCard.addView(makeButton("Describe what is ahead", false) {
-            if (!cameraRunning) ensureCameraPermission() else {
-                lastAnnouncement = ""
-                lastAnnouncementAt = 0L
-                updateStatus("Looking at the current scene…")
-                speak("Looking at the scene. I will describe detected objects when available.")
-            }
+        voiceCard.addView(makeButton("Describe what is ahead with AI", false) {
+            describeScene("Describe the scene ahead. Focus on nearby objects, people, signs, doors, and anything relevant to orientation.")
         })
         content.addView(voiceCard)
 
@@ -217,30 +212,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val provider = future.get()
                 cameraProvider = provider
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                val detector = ObjectDetection.getClient(ObjectDetectorOptions.Builder()
-                    .setDetectorMode(ObjectDetectorOptions.STREAM_MODE).enableMultipleObjects().enableClassification().build())
-                val analysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                analysis.setAnalyzer(cameraExecutor) { proxy ->
-                    val media = proxy.image
-                    if (media == null) proxy.close() else {
-                        val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-                        checkForLowLight(proxy)
-                        detector.process(image)
-                            .addOnSuccessListener { objects ->
-                                val labels = objects.mapNotNull { obj ->
-                                    obj.labels.firstOrNull()?.text
-                                }.distinct()
-                                if (labels.isNotEmpty()) announceDetected(labels)
-                            }
-                            .addOnCompleteListener { proxy.close() }
-                    }
-                }
+                imageCapture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .build()
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
                 cameraRunning = true
-                runOnUiThread { cameraState.text = "●  CAMERA ACTIVE"; cameraState.setTextColor(Color.rgb(92, 220, 190)) }
-                updateStatus("Camera is on. Tap Speak whenever you want to give a command.")
+                runOnUiThread {
+                    cameraState.text = "●  CAMERA ACTIVE"
+                    cameraState.setTextColor(Color.rgb(92, 220, 190))
+                }
+                updateStatus("Camera is on. It stays quiet until you ask for a scene description.")
             } catch (e: Exception) {
                 updateStatus("Camera could not start: ${e.localizedMessage ?: "unknown error"}")
                 speak("I could not start the camera.")
@@ -248,57 +230,51 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    // This only checks for very low brightness. It does not attempt to diagnose blur or lens dirt.
-    private fun checkForLowLight(proxy: androidx.camera.core.ImageProxy) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastDarkWarningAt < 20000 || listening || (tts.isSpeaking)) return
-        val plane = proxy.planes.firstOrNull() ?: return
-        val buffer = plane.buffer.duplicate()
-        val width = proxy.width
-        val height = proxy.height
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-        var sum = 0L
-        var count = 0
-        var y = height / 8
-        while (y < height * 7 / 8) {
-            var x = width / 8
-            while (x < width * 7 / 8) {
-                val index = y * rowStride + x * pixelStride
-                if (index < buffer.limit()) {
-                    sum += (buffer.get(index).toInt() and 0xFF)
-                    count++
+    private fun describeScene(question: String) {
+        val baseUrl = BuildConfig.VISIONMATE_API_BASE_URL.trim()
+        if (baseUrl.isBlank()) {
+            updateStatus("AI backend URL is not configured. Follow backend/README.md to deploy it and configure VISIONMATE_API_BASE_URL.")
+            speak("The AI service has not been connected yet.")
+            return
+        }
+        if (!cameraRunning || imageCapture == null) {
+            updateStatus("Start the camera first, then ask for a scene description.")
+            ensureCameraPermission()
+            return
+        }
+        updateStatus("Capturing the scene…")
+        val photo = File(cacheDir, "visionmate-scene-${System.currentTimeMillis()}.jpg")
+        val options = ImageCapture.OutputFileOptions.Builder(photo).build()
+        imageCapture?.takePicture(options, ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    updateStatus("Sending the image securely to VisionMate AI…")
+                    OpenAiVisionClient(baseUrl).describe(photo, question) { result ->
+                        runOnUiThread {
+                            photo.delete()
+                            result.onSuccess { description ->
+                                updateStatus(description)
+                                speak(description)
+                            }.onFailure { error ->
+                                val message = error.message ?: "Please try again."
+                                updateStatus("AI description failed: $message")
+                                speak("I could not describe the scene. $message")
+                            }
+                        }
+                    }
                 }
-                x += 24
-            }
-            y += 24
-        }
-        if (count == 0) return
-        val dark = sum.toDouble() / count < 28.0
-        if (dark && !lastDarkWarning) {
-            lastDarkWarning = true
-            lastDarkWarningAt = now
-            runOnUiThread { updateStatus("The camera view looks very dark. Try pointing toward a brighter area.") }
-            speak("The camera view looks very dark. Try pointing toward a brighter area.")
-        } else if (!dark) {
-            lastDarkWarning = false
-        }
-    }
 
-    private fun announceDetected(labels: List<String>) {
-        if (listening || !::tts.isInitialized || tts.isSpeaking) return
-        val now = SystemClock.elapsedRealtime()
-        val message = "I can see " + labels.take(2).joinToString(" and ")
-        if (message != lastAnnouncement && now - lastAnnouncementAt > 12000) {
-            lastAnnouncement = message
-            lastAnnouncementAt = now
-            runOnUiThread { updateStatus(message) }
-            speak(message)
-        }
+                override fun onError(exception: ImageCaptureException) {
+                    photo.delete()
+                    updateStatus("Could not capture an image: ${exception.message ?: "camera error"}")
+                    speak("I could not capture an image.")
+                }
+            })
     }
 
     private fun stopCamera() {
         cameraProvider?.unbindAll()
+        imageCapture = null
         cameraRunning = false
         runOnUiThread { cameraState.text = "●  CAMERA OFF"; cameraState.setTextColor(Color.rgb(255, 190, 90)) }
         updateStatus("Camera stopped.")
@@ -387,6 +363,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     launchSafely(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")))
                 }
             }
+            lower == "describe" || lower.startsWith("describe ") -> describeScene(command.removePrefix("describe").trim().ifBlank { "Describe the scene in front of me." })
             lower == "where am i" || lower == "what is my location" -> announceLocation()
             lower == "stop camera" -> { stopCamera(); speak("Camera stopped.") }
             lower == "start camera" -> ensureCameraPermission()
