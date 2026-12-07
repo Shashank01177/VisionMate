@@ -45,6 +45,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Publish direct APK download on GitHub Releases
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.4.0-build-${{ github.run_number }}
